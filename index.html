@@ -6,6 +6,7 @@
 <title>Student Events</title>
 <link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,500;9..144,600&family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
 <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
 <style>
 :root{--bg:#0d0f1a;--card:#161a2b;--line:#2a3050;--text:#eef0fa;--muted:#9aa1c4;--a:#8b7cff;--b:#4fd1c5;--warn:#f5b85b;--bad:#ff7b8a}
 *{box-sizing:border-box;margin:0;padding:0}
@@ -53,222 +54,230 @@ dialog #toast{position:sticky;transform:none;left:0;margin-top:14px}
 </style>
 </head>
 <body>
-<div id="demo" hidden>Preview only, with sample events. Sign-ups made here are NOT sent to the organisers.</div>
 <div class="wrap">
   <header>
     <div class="brand">Student Events<small>School of Engineering, Temasek Polytechnic</small></div>
-    <nav id="nav">
+    <nav id="nav" hidden>
       <button data-go="events">Events</button>
       <button data-go="photos">Photos</button>
-      <button data-go="organiser">Organiser</button>
+      <button data-go="organiser" id="adminTab" hidden>Admin</button>
+      <button data-act="logout">Sign out</button>
     </nav>
   </header>
   <main id="main"><p class="muted">Loading…</p></main>
 </div>
 <dialog id="dlg"></dialog>
 <div id="toast" role="status"></div>
-
 <script>
 'use strict';
-// Hosting outside Apps Script (for example GitHub Pages)? Paste your web app link (ends in /exec) between the quotes.
-var API_URL = '';
-var GAS = !!(typeof google !== 'undefined' && google.script && google.script.run);
-var LIVE = GAS || !!API_URL;
-var S = { view:'events', events:[], url:'', now:'', token:'', role:'', sel:'', people:[], search:'', checkin:null, viewer:null };
+// Paste your two values from Supabase (Project Settings > API keys). Never paste the secret or service_role key here.
+var SUPABASE_URL = 'https://slatvuzzqothnirqwjut.supabase.co';
+var SUPABASE_KEY = 'sb_publishable_4fVa-xTwUUczoW3Uc8s9kg_SAiDmBHt';
+
+var SITE = location.href.split(/[?#]/)[0];
+var db = SUPABASE_URL && SUPABASE_KEY && window.supabase ? window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY) : null;
+var S = { view:'events', events:[], role:null, email:'', sel:'', people:[], search:'', done:'' };
 var $ = function (s) { return document.querySelector(s); };
 function esc(v){return String(v==null?'':v).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
-function when(s){return s?new Date(s+':00+08:00').toLocaleString('en-GB',{timeZone:'Asia/Singapore',day:'numeric',month:'short',year:'numeric',hour:'numeric',minute:'2-digit',hour12:true}):'';}
+function when(s){return s?new Date(s).toLocaleString('en-GB',{timeZone:'Asia/Singapore',day:'numeric',month:'short',year:'numeric',hour:'numeric',minute:'2-digit',hour12:true}):'';}
+function local(s){return s?new Date(Date.parse(s)+8*36e5).toISOString().slice(0,16):'';}
 function ev(id){return S.events.filter(function(e){return e.id===id;})[0];}
+function allowed(email){return /^[^@\s]+@((student\.)?tp\.edu\.sg|gmail\.com)$/.test(email);}
+function keep(k,v){try{if(v===undefined)return localStorage.getItem(k);if(v===null)localStorage.removeItem(k);else localStorage.setItem(k,v);}catch(x){return null;}}
 var toastTimer;
 function toast(msg){
   var t=$('#toast'), d=$('#dlg'); (d.open?d:document.body).appendChild(t);
   t.textContent=msg; t.style.display='block';
-  clearTimeout(toastTimer); toastTimer=setTimeout(function(){t.style.display='none';},4500);
+  clearTimeout(toastTimer); toastTimer=setTimeout(function(){t.style.display='none';},5000);
 }
-function call(action,data){
-  data=data||{}; if(S.token) data.token=S.token;
-  return new Promise(function(ok,no){
-    function done(r){ r.ok?ok(r.data):no(new Error(r.error)); }
-    if(GAS) google.script.run.withSuccessHandler(done).withFailureHandler(no).api(action,data);
-    else if(API_URL) fetch(API_URL,{method:'POST',body:JSON.stringify({action:action,data:data})}).then(function(x){return x.json();}).then(done).catch(function(){no(new Error('Cannot reach the sign-up system. Please try again.'));});
-    else setTimeout(function(){done(demo(action,data));},60);
-  });
-}
-function run(p){return p.catch(function(e){
-  toast(e.message);
-  if(/sign in again/.test(e.message)){S.token='';S.role='';closeDlg();render();}
-});}
-function refresh(){return call('init').then(function(d){S.events=d.events;S.url=GAS?d.url:location.href.split(/[?#]/)[0];S.now=d.now;});}
+function must(r){ if(r.error) throw new Error(r.error.message); return r.data; }
+function rpc(name,args){ return db.rpc(name,args).then(must); }
+function run(p){ return p.catch(function(e){ toast(e.message); }); }
 function openDlg(html){var d=$('#dlg');document.body.appendChild($('#toast'));d.innerHTML=html;if(!d.open)d.showModal();}
 function closeDlg(){var d=$('#dlg');document.body.appendChild($('#toast'));if(d.open)d.close();d.innerHTML='';}
 function formData(f){var o={};Array.prototype.forEach.call(f.elements,function(el){if(el.name)o[el.name]=el.type==='checkbox'?el.checked:el.value;});return o;}
 function field(label,name,type,extra,value){return '<label>'+label+'<input name="'+name+'" type="'+(type||'text')+'" value="'+esc(value)+'" required '+(extra||'')+'></label>';}
+function box(html){return '<div class="card stack" style="max-width:460px;margin:50px auto">'+html+'</div>';}
+
+/* ---------- sign-in ---------- */
+function showSignIn(){
+  $('#nav').hidden=true;
+  $('#main').innerHTML=box('<h1>Sign in</h1><p class="muted">Enter your Gmail or TP email and we will send you a sign-in link. No password needed.</p><form data-form="signin" class="stack">'+field('Email','email','email','placeholder="name@gmail.com" autocomplete="email"')+'<button class="primary">Email me a link</button></form>');
+}
+/* The link only opens this button, so email scanners cannot use up the link. */
+function showConfirm(hash){
+  $('#main').innerHTML=box('<h1>Almost there</h1><p class="muted">Press the button to finish signing in.</p><button class="primary" data-act="verify" data-id="'+esc(hash)+'">Sign me in</button>');
+}
+function enter(session){
+  S.email=session.user.email;
+  return load().then(function(){
+    $('#nav').hidden=false; $('#adminTab').hidden=!S.role;
+    var pending=keep('checkin');
+    if(pending){
+      keep('checkin',null); var p=pending.split('|');
+      return rpc('check_in',{p_event:p[0],p_key:p[1]}).then(function(title){S.done=title;S.view='checkin';return load().then(render);},function(e){render();toast(e.message);});
+    }
+    render();
+  });
+}
+function load(){ return rpc('list_events').then(function(d){S.events=d.events;S.role=d.role;}); }
 
 /* ---------- views ---------- */
 function render(){
-  Array.prototype.forEach.call(document.querySelectorAll('#nav button'),function(b){b.className=b.dataset.go===S.view?'on':'';});
-  $('#nav').hidden=S.view==='checkin';
-  $('#main').innerHTML={events:vEvents,photos:vPhotos,organiser:vOrganiser,checkin:vCheckin}[S.view]();
+  Array.prototype.forEach.call(document.querySelectorAll('#nav button[data-go]'),function(b){b.className=b.dataset.go===S.view?'on':'';});
+  $('#main').innerHTML={events:vEvents,photos:vPhotos,organiser:vAdmin,checkin:vCheckin}[S.view]();
 }
-function isOpen(e){return e.status==='open'&&S.now<=e.closing;}
+function isOpen(e){return e.status==='open'&&new Date()<=new Date(e.closing_at);}
 function vEvents(){
-  var list=S.events.filter(function(e){return e.status==='open';}).sort(function(a,b){return a.start.localeCompare(b.start);});
-  return '<section class="hero"><h1>Find your next <em>experience</em>.</h1><p>Sign up for School of Engineering student events.</p></section><div class="grid">'+
+  var list=S.events.filter(function(e){return e.status==='open';});
+  return '<section class="hero"><h1>Find your next <em>experience</em>.</h1><p>Signed in as '+esc(S.email)+'</p></section><div class="grid">'+
   (list.map(function(e){
     var left=Math.max(e.capacity-e.confirmed,0), open=isOpen(e);
-    var badge=!open?'<span class="badge off">Registration closed</span>':left?'<span class="badge">'+left+' places left</span>':'<span class="badge warn">Full: waiting list open</span>';
-    return '<article class="card stack">'+badge+'<h2>'+esc(e.title)+'</h2><div>'+when(e.start)+'<div class="muted">'+esc(e.venue)+'</div></div><p class="muted pre">'+esc(e.description)+'</p>'+
-    '<div class="bar" aria-hidden="true"><i style="width:'+Math.min(100,e.confirmed/e.capacity*100)+'%"></i></div>'+
-    '<div class="muted">Sign-up closes '+when(e.closing)+'</div>'+
-    '<button class="primary" data-act="signup" data-id="'+e.id+'" '+(open?'':'disabled')+'>'+(!open?'Closed':left?'Register':'Join waiting list')+'</button></article>';
+    var badge=e.mine?'<span class="badge '+(e.mine==='waiting'?'warn':'')+'">'+(e.mine==='waiting'?'You are on the waiting list':'You are registered ✓')+'</span>':
+      !open?'<span class="badge off">Registration closed</span>':left?'<span class="badge">'+left+' places left</span>':'<span class="badge warn">Full: waiting list open</span>';
+    return '<article class="card stack">'+badge+'<h2>'+esc(e.title)+'</h2><div>'+when(e.start_at)+'<div class="muted">'+esc(e.venue)+'</div></div><p class="muted pre">'+esc(e.description)+'</p>'+
+    '<div class="bar" aria-hidden="true"><i style="width:'+Math.min(100,e.confirmed/e.capacity*100)+'%"></i></div><div class="muted">Sign-up closes '+when(e.closing_at)+'</div>'+
+    (e.mine?'':'<button class="primary" data-act="signup" data-id="'+e.id+'" '+(open?'':'disabled')+'>'+(!open?'Closed':left?'Register':'Join waiting list')+'</button>')+'</article>';
   }).join('')||'<p class="muted">No events are open just now. Please check back soon.</p>')+'</div>';
 }
 function signupForm(e){
-  openDlg('<h2>'+esc(e.title)+'</h2><p class="muted">'+when(e.start)+' · '+esc(e.venue)+'</p><form data-form="register" class="form" style="margin-top:16px">'+
-  '<input type="hidden" name="eventId" value="'+e.id+'">'+
-  field('Full name','name')+field('Student ID','studentId','text','maxlength="20"')+field('School email','email','email')+field('Diploma','diploma')+
+  openDlg('<h2>'+esc(e.title)+'</h2><p class="muted">'+when(e.start_at)+' · '+esc(e.venue)+'<br>Registering as '+esc(S.email)+'</p><form data-form="register" class="form" style="margin-top:16px"><input type="hidden" name="event" value="'+e.id+'">'+
+  field('Full name','name')+field('Student ID','student_id','text','maxlength="20"')+field('Diploma','diploma')+
   '<label>Year of study<select name="year" required><option value="">Choose</option><option>1</option><option>2</option><option>3</option></select></label>'+
-  field('Mobile number','mobile','tel')+field('Emergency contact name','emergencyName')+field('Emergency contact number','emergencyPhone','tel')+
+  field('Mobile number','mobile','tel')+field('Emergency contact name','emergency_name')+field('Emergency contact number','emergency_phone','tel')+
   '<label class="tick full"><input type="checkbox" name="consent" required><span>I agree that Temasek Polytechnic staff organising this event may use these details to run it and to contact me or my emergency contact. Photos taken at the event may be shared with registered students. I have told my emergency contact that I am giving their details.</span></label>'+
   '<div class="row full"><button class="primary">Submit registration</button><button type="button" data-act="close">Cancel</button></div></form>');
 }
 function vPhotos(){
-  var done=S.events.filter(function(e){return e.status==='completed';}).sort(function(a,b){return b.start.localeCompare(a.start);});
-  return '<section class="hero"><h1>Event <em>moments</em>.</h1><p>Photos are for students registered for each event.</p></section><div class="grid">'+
-  (done.map(function(e){return '<article class="card stack"><span class="badge off">Completed</span><h2>'+esc(e.title)+'</h2><div class="muted">'+when(e.start)+' · '+esc(e.venue)+'</div><p class="pre">'+esc(e.summary)+'</p><button data-act="viewphotos" data-id="'+e.id+'">View photos</button></article>';}).join('')||'<p class="muted">Photos will appear here after an event.</p>')+'</div>';
+  var done=S.events.filter(function(e){return e.status==='completed';}).reverse();
+  return '<section class="hero"><h1>Event <em>moments</em>.</h1><p>You can see photos for events you registered for.</p></section><div class="grid">'+
+  (done.map(function(e){var can=S.role==='organiser'||e.mine==='confirmed';return '<article class="card stack"><span class="badge off">Completed</span><h2>'+esc(e.title)+'</h2><div class="muted">'+when(e.start_at)+' · '+esc(e.venue)+'</div><p class="pre">'+esc(e.summary)+'</p>'+(can?'<button data-act="viewphotos" data-id="'+e.id+'">View photos</button>':'')+'</article>';}).join('')||'<p class="muted">Photos will appear here after an event.</p>')+'</div>';
 }
-function vCheckin(){
-  var c=S.checkin, e=ev(c.eventId);
-  if(c.done) return '<div class="card stack" style="max-width:440px;margin:40px auto;text-align:center"><h1>You are checked in ✓</h1><p>'+esc(c.done)+'</p><p class="muted">Enjoy the event. You may close this page.</p></div>';
-  return '<div class="card" style="max-width:440px;margin:40px auto"><h2>Event check-in</h2><p class="muted">'+esc(e?e.title:'')+'</p><form data-form="checkin" class="stack" style="margin-top:14px">'+field('Student ID','studentId','text','autocomplete="off"')+'<button class="primary">Check me in</button></form></div>';
-}
-function vOrganiser(){
-  if(!S.token) return '<div class="card" style="max-width:420px;margin:40px auto"><h2>Organiser sign-in</h2>'+(LIVE?
-    '<form data-form="login" class="stack" style="margin-top:14px">'+field('Access code','code','password')+'<button class="primary">Sign in</button></form>':
-    '<p class="muted">Preview mode needs no code. Choose a role to try.</p><div class="row" style="margin-top:14px"><button class="primary" data-act="demologin" data-id="organiser">Organiser</button><button data-act="demologin" data-id="helper">Student helper</button></div>')+'</div>';
+function vCheckin(){return box('<h1>You are checked in ✓</h1><p>'+esc(S.done)+'</p><button data-go="events">Go to events</button>');}
+function vAdmin(){
   var boss=S.role==='organiser', e=ev(S.sel);
-  var head='<div class="row" style="justify-content:space-between;margin:14px 0"><h1>'+(boss?'Organiser dashboard':'Attendance')+'</h1><div class="row">'+(boss?'<button class="primary" data-act="edit">New event</button>':'')+'<button data-act="reload">Refresh</button><button data-act="logout">Sign out</button></div></div>';
-  var pick='<label>Event<select id="pick"><option value="">Choose an event</option>'+S.events.slice().sort(function(a,b){return b.start.localeCompare(a.start);}).map(function(x){return '<option value="'+x.id+'"'+(x.id===S.sel?' selected':'')+'>'+esc(x.title)+' ('+when(x.start)+')'+(x.status==='completed'?' - completed':'')+'</option>';}).join('')+'</select></label>';
+  var head='<div class="row" style="justify-content:space-between;margin:14px 0"><h1>'+(boss?'Admin portal':'Attendance')+'</h1><div class="row">'+(boss?'<button class="primary" data-act="edit">New event</button>':'')+'<button data-act="reload">Refresh</button></div></div>';
+  var pick='<label>Event<select id="pick"><option value="">Choose an event</option>'+S.events.slice().reverse().map(function(x){return '<option value="'+x.id+'"'+(x.id===S.sel?' selected':'')+'>'+esc(x.title)+' ('+when(x.start_at)+')'+(x.status==='completed'?' - completed':'')+'</option>';}).join('')+'</select></label>';
   if(!e) return head+pick;
   var stats='<div class="stats">'+[['Confirmed',e.confirmed+' / '+e.capacity],['Waiting list',e.waiting],['Attended',e.attended],['Attendance rate',e.confirmed?Math.round(e.attended/e.confirmed*100)+'%':'-']].map(function(s){return '<div class="card stat"><b>'+s[1]+'</b><span class="muted">'+s[0]+'</span></div>';}).join('')+'</div>';
-  var tools='<div class="row">'+(e.status==='open'?(e.attendanceOpen?'<button class="primary" data-act="showqr">Show QR code</button><button data-act="closeatt">Close check-in</button>':'<button class="primary" data-act="openatt">Open check-in</button>'):'')+
+  var tools='<div class="row">'+(e.status==='open'?(e.attendance_open?'<button class="primary" data-act="showqr">Show QR code</button><button data-act="closeatt">Close check-in</button>':'<button class="primary" data-act="openatt">Open check-in</button>'):'')+
     (boss?'<button data-act="edit" data-id="'+e.id+'">Edit event</button><button data-act="closure">'+(e.status==='completed'?'Summary and photos':'Close event and add photos')+'</button><button data-act="csv">Download CSV</button><button data-act="print">Print report</button>':'')+'</div>';
-  var table='<div class="card" style="margin-top:14px"><label>Search name or student ID<input id="search" value="'+esc(S.search)+'"></label><div class="table" id="plist">'+peopleTable(e)+'</div></div>';
-  return head+pick+stats+tools+table;
+  return head+pick+stats+tools+'<div class="card" style="margin-top:14px"><label>Search name or student ID<input id="search" value="'+esc(S.search)+'"></label><div class="table" id="plist">'+peopleTable()+'</div></div>';
 }
-function peopleTable(e){
+function peopleTable(){
   var boss=S.role==='organiser', q=S.search.toLowerCase();
-  var list=S.people.filter(function(p){return (p.name+' '+p.studentId).toLowerCase().indexOf(q)>-1;});
+  var list=S.people.filter(function(p){return (p.name+' '+p.student_id).toLowerCase().indexOf(q)>-1;});
   if(!list.length) return '<p class="muted" style="padding:14px 0">No students to show.</p>';
   return '<table><thead><tr><th>Student</th>'+(boss?'<th>Course and contact</th><th>Emergency contact</th>':'')+'<th>Status</th><th>Attendance</th>'+(boss?'<th></th>':'')+'</tr></thead><tbody>'+
-  list.map(function(p){return '<tr><td><b>'+esc(p.name)+'</b><div class="muted">'+esc(p.studentId)+'</div></td>'+
-    (boss?'<td>'+esc(p.diploma)+', Year '+esc(p.year)+'<div class="muted">'+esc(p.email)+'<br>'+esc(p.mobile)+'</div></td><td>'+esc(p.emergencyName)+'<div class="muted">'+esc(p.emergencyPhone)+'</div></td>':'')+
+  list.map(function(p){return '<tr><td><b>'+esc(p.name)+'</b><div class="muted">'+esc(p.student_id)+'</div></td>'+
+    (boss?'<td>'+esc(p.diploma)+', Year '+esc(p.year)+'<div class="muted">'+esc(p.email)+'<br>'+esc(p.mobile)+'</div></td><td>'+esc(p.emergency_name)+'<div class="muted">'+esc(p.emergency_phone)+'</div></td>':'')+
     '<td><span class="badge '+(p.status==='waiting'?'warn':'')+'">'+(p.status==='waiting'?'Waiting':'Confirmed')+'</span></td>'+
-    '<td>'+(p.status==='confirmed'?'<button class="small '+(p.attendedAt?'on':'')+'" data-act="mark" data-id="'+p.id+'">'+(p.attendedAt?'✓ Present':'Mark present')+'</button>':'-')+'</td>'+
+    '<td>'+(p.status==='confirmed'?'<button class="small '+(p.attended_at?'on':'')+'" data-act="mark" data-id="'+p.id+'">'+(p.attended_at?'✓ Present':'Mark present')+'</button>':'-')+'</td>'+
     (boss?'<td><button class="small danger" data-act="askcancel" data-id="'+p.id+'">Remove</button></td>':'')+'</tr>';}).join('')+'</tbody></table>';
 }
 function loadPeople(){
-  if(!S.sel){S.people=[];render();return Promise.resolve();}
   var id=S.sel;
-  return refresh().then(function(){return call('people',{eventId:id});}).then(function(p){if(id===S.sel){S.people=p;render();}});
+  return load().then(function(){return id?rpc('event_people',{p_event:id}):[];}).then(function(p){if(id===S.sel){S.people=p;render();}});
 }
 function eventForm(e){
   e=e||{};
-  openDlg('<h2>'+(e.id?'Edit event':'New event')+'</h2><form data-form="saveEvent" class="form" style="margin-top:14px"><input type="hidden" name="id" value="'+esc(e.id)+'">'+
-  '<div class="full">'+field('Title','title','text','',e.title)+'</div>'+field('Date and time','start','datetime-local','',e.start)+field('Venue','venue','text','',e.venue)+
-  field('Maximum places','capacity','number','min="1"',e.capacity)+field('Sign-up closes','closing','datetime-local','',e.closing)+
-  '<label class="full">Description<textarea name="description" rows="3">'+esc(e.description)+'</textarea></label>'+
-  '<div class="row full"><button class="primary">Save event</button><button type="button" data-act="close">Cancel</button></div></form>');
+  openDlg('<h2>'+(e.id?'Edit event':'New event')+'</h2><form data-form="event" class="form" style="margin-top:14px"><input type="hidden" name="id" value="'+esc(e.id)+'">'+
+  '<div class="full">'+field('Title','title','text','',e.title)+'</div>'+field('Date and time','start','datetime-local','',local(e.start_at))+field('Venue','venue','text','',e.venue)+
+  field('Maximum places','capacity','number','min="1"',e.capacity)+field('Sign-up closes','closing','datetime-local','',local(e.closing_at))+
+  '<label class="full">Description<textarea name="description" rows="3">'+esc(e.description)+'</textarea></label><div class="row full"><button class="primary">Save event</button><button type="button" data-act="close">Cancel</button></div></form>');
 }
 function showQR(){
   var e=ev(S.sel);
-  return call('checkKey',{eventId:e.id}).then(function(r){
-    var link=S.url+'?checkin='+encodeURIComponent(e.id)+'&k='+r.key;
-    openDlg('<div style="text-align:center"><h2>Scan to check in</h2><p class="muted">'+esc(e.title)+'</p><div id="qr"></div>'+(LIVE?'':'<p class="muted">Preview only: phones cannot use this code.</p><p><button data-act="trycheck" data-id="'+r.key+'">Try the student check-in screen</button></p>')+'<p style="margin-top:10px"><button data-act="close">Done</button></p></div>');
+  return rpc('checkin_key',{p_event:e.id}).then(function(key){
+    var link=SITE+'?checkin='+e.id+'&k='+key;
+    openDlg('<div style="text-align:center"><h2>Scan to check in</h2><p class="muted">'+esc(e.title)+'</p><div id="qr" data-link="'+esc(link)+'"></div><p><button data-act="close">Done</button></p></div>');
     if(window.QRCode) new QRCode($('#qr'),{text:link,width:260,height:260,correctLevel:QRCode.CorrectLevel.M});
     else $('#qr').textContent=link;
+  });
+}
+function showPhotos(eventId,editable){
+  return db.from('photos').select('id,path').eq('event_id',eventId).order('created_at').then(must).then(function(list){
+    var g=$('#gallery'); if(!g)return;
+    if(!list.length){g.innerHTML='<p class="muted">No photos yet.</p>';return;}
+    return db.storage.from('photos').createSignedUrls(list.map(function(p){return p.path;}),3600).then(must).then(function(urls){
+      g.innerHTML=list.map(function(p,i){return '<figure><img alt="Event photo" src="'+esc(urls[i].signedUrl)+'">'+(editable?'<button class="small danger" data-act="delphoto" data-id="'+p.id+'" data-path="'+esc(p.path)+'">Delete</button>':'')+'</figure>';}).join('');
+    });
   });
 }
 function closureForm(){
   var e=ev(S.sel);
   openDlg('<h2>Event closure</h2><p class="muted">'+esc(e.title)+'</p><form data-form="complete" class="stack" style="margin-top:14px"><label>Closing summary<textarea name="summary" rows="4">'+esc(e.summary)+'</textarea></label><div class="row"><button class="primary">'+(e.status==='completed'?'Save summary':'Save and mark completed')+'</button>'+(e.status==='completed'?'<button type="button" data-act="reopen">Reopen event</button>':'')+'<button type="button" data-act="close">Close window</button></div></form>'+
-  '<hr style="border-color:var(--line);margin:18px 0"><label>Add photos<input type="file" id="files" accept="image/*" multiple></label><p class="muted">Photos show on the Photos page once the event is marked completed.</p><div class="gallery" id="gallery"></div>');
-  return showPhotos(e.id,{},true);
-}
-function showPhotos(eventId,cred,editable){
-  var copy=function(o){return Object.assign({},cred,o);};
-  return call('photos',copy({eventId:eventId})).then(function(list){
-    var g=$('#gallery'); if(!g)return;
-    g.innerHTML=list.length?list.map(function(p){return '<figure data-photo="'+p.id+'"><img alt="'+esc(p.caption||'Event photo')+'"><figcaption class="muted">'+esc(p.caption)+'</figcaption>'+(editable?'<button class="small danger" data-act="delphoto" data-id="'+p.id+'">Delete</button>':'')+'</figure>';}).join(''):'<p class="muted">No photos yet.</p>';
-    return list.reduce(function(chain,p){return chain.then(function(){
-      var img=g.querySelector('[data-photo="'+p.id+'"] img'); if(!img||!img.isConnected)return;
-      return call('photo',copy({id:p.id})).then(function(r){img.src=r.image;});
-    });},Promise.resolve());
-  });
+  '<hr style="border-color:var(--line);margin:18px 0"><label>Add photos<input type="file" id="files" accept="image/*" multiple></label><p class="muted">Students see photos once the event is marked completed.</p><div class="gallery" id="gallery"></div>');
+  return showPhotos(e.id,true);
 }
 function shrink(file){
   return new Promise(function(ok,no){
     var url=URL.createObjectURL(file), img=new Image();
-    img.onload=function(){var k=Math.min(1,1600/Math.max(img.width,img.height)),c=document.createElement('canvas');c.width=img.width*k;c.height=img.height*k;c.getContext('2d').drawImage(img,0,0,c.width,c.height);URL.revokeObjectURL(url);ok(c.toDataURL('image/jpeg',0.82));};
+    img.onload=function(){var k=Math.min(1,1600/Math.max(img.width,img.height)),c=document.createElement('canvas');c.width=img.width*k;c.height=img.height*k;c.getContext('2d').drawImage(img,0,0,c.width,c.height);URL.revokeObjectURL(url);c.toBlob(ok,'image/jpeg',0.82);};
     img.onerror=function(){no(new Error('Could not read '+file.name+'. Please use JPG or PNG.'));};
     img.src=url;
   });
 }
 function csv(){
-  var e=ev(S.sel), cols=['name','studentId','email','diploma','year','mobile','emergencyName','emergencyPhone','status','attendedAt','created'];
+  var e=ev(S.sel), cols=['name','student_id','email','diploma','year','mobile','emergency_name','emergency_phone','status','attended_at','created_at'];
   function cell(v){v=String(v==null?'':v);if(/^[=+\-@]/.test(v))v="'"+v;return '"'+v.replace(/"/g,'""')+'"';}
   var out=[cols.join(',')].concat(S.people.map(function(p){return cols.map(function(c){return cell(p[c]);}).join(',');})).join('\r\n');
   var a=document.createElement('a');a.href=URL.createObjectURL(new Blob(['\ufeff'+out],{type:'text/csv'}));
   a.download=e.title.replace(/[^\w ]+/g,'').trim()+' registrations.csv';document.body.appendChild(a);a.click();a.remove();
 }
 
-/* ---------- events ---------- */
+/* ---------- actions ---------- */
 document.addEventListener('click',function(x){
   var b=x.target.closest('button'); if(!b)return;
-  if(b.dataset.go){S.view=b.dataset.go;render();run((S.view==='organiser'&&S.sel&&S.token)?loadPeople():refresh().then(render));return;}
+  if(b.dataset.go){S.view=b.dataset.go;render();run(S.view==='organiser'?loadPeople():load().then(render));return;}
   var a=b.dataset.act,id=b.dataset.id; if(!a)return;
   if(a==='signup') signupForm(ev(id));
   else if(a==='close') closeDlg();
-  else if(a==='demologin') run(call('login',{code:id}).then(signedIn));
-  else if(a==='logout'){S.token='';S.role='';S.sel='';S.people=[];render();}
-  else if(a==='reload') run(S.sel?loadPeople():refresh().then(render));
+  else if(a==='logout') run(db.auth.signOut().then(function(){location.href=SITE;}));
+  else if(a==='verify'){b.disabled=true;run(db.auth.verifyOtp({token_hash:id,type:'email'}).then(function(r){
+      history.replaceState(null,'',SITE);
+      if(r.error){showSignIn();throw new Error('That link has expired or was already used. Please ask for a new one.');}
+      return enter(r.data.session);
+    }));}
+  else if(a==='reload') run(loadPeople());
   else if(a==='edit') eventForm(ev(id));
-  else if(a==='openatt') run(call('setAttendance',{eventId:S.sel,open:true}).then(loadPeople).then(showQR));
-  else if(a==='closeatt') run(call('setAttendance',{eventId:S.sel,open:false}).then(loadPeople));
+  else if(a==='openatt') run(rpc('set_checkin',{p_event:S.sel,p_open:true}).then(loadPeople).then(showQR));
+  else if(a==='closeatt') run(rpc('set_checkin',{p_event:S.sel,p_open:false}).then(loadPeople));
   else if(a==='showqr') run(showQR());
-  else if(a==='trycheck'){closeDlg();S.checkin={eventId:S.sel,key:id};S.view='checkin';render();toast('This is what students see after scanning.');}
-  else if(a==='mark'){var p=S.people.filter(function(q){return q.id===id;})[0];b.disabled=true;run(call('mark',{id:id,present:!p.attendedAt}).then(loadPeople));}
+  else if(a==='mark'){var p=S.people.filter(function(q){return q.id===id;})[0];b.disabled=true;run(rpc('mark_present',{p_id:id,p_present:!p.attended_at}).then(loadPeople));}
   else if(a==='askcancel') openDlg('<h3>Remove this registration?</h3><p class="muted">The next student on the waiting list will move up. Please let them know.</p><div class="row" style="margin-top:14px"><button class="danger" data-act="cancel" data-id="'+id+'">Remove</button><button data-act="close">Keep</button></div>');
-  else if(a==='cancel') run(call('cancel',{id:id}).then(function(){closeDlg();return loadPeople();}));
+  else if(a==='cancel') run(rpc('cancel_registration',{p_id:id}).then(function(){closeDlg();return loadPeople();}));
   else if(a==='closure') run(closureForm());
-  else if(a==='reopen') run(call('complete',{eventId:S.sel,reopen:true,summary:ev(S.sel).summary}).then(function(){closeDlg();return loadPeople();}));
+  else if(a==='reopen') run(db.from('events').update({status:'open'}).eq('id',S.sel).then(must).then(function(){closeDlg();return loadPeople();}));
   else if(a==='delphoto'){
     if(b.textContent!=='Confirm delete'){b.textContent='Confirm delete';return;}
-    run(call('deletePhoto',{id:id}).then(function(){return showPhotos(S.sel,{},true);}));
+    run(db.storage.from('photos').remove([b.dataset.path]).then(must).then(function(){return db.from('photos').delete().eq('id',id).then(must);}).then(function(){return showPhotos(S.sel,true);}));
   }
+  else if(a==='viewphotos'){openDlg('<h2>'+esc(ev(id).title)+'</h2><div class="gallery" id="gallery"></div><p style="margin-top:14px"><button data-act="close">Close</button></p>');run(showPhotos(id,false));}
   else if(a==='csv') csv();
   else if(a==='print') window.print();
-  else if(a==='viewphotos'){
-    var e=ev(id);
-    if(S.role==='organiser'){openDlg('<h2>'+esc(e.title)+'</h2><div class="gallery" id="gallery"></div><p style="margin-top:14px"><button data-act="close">Close</button></p>');run(showPhotos(id,{},false));}
-    else openDlg('<h2>'+esc(e.title)+'</h2><p class="muted">Enter the details you registered with.</p><form data-form="viewer" class="form" style="margin-top:14px"><input type="hidden" name="eventId" value="'+id+'">'+field('Student ID','studentId')+field('School email','email','email')+'<div class="row full"><button class="primary">Show photos</button><button type="button" data-act="close">Close</button></div></form><div class="gallery" id="gallery"></div>');
-  }
 });
-function signedIn(r){S.token=r.token;S.role=r.role;S.view='organiser';render();}
 document.addEventListener('submit',function(x){
   x.preventDefault();
   var f=x.target,kind=f.dataset.form,d=formData(f),btn=f.querySelector('button.primary');
   btn.disabled=true;
   var job;
-  if(kind==='register') job=call('register',d).then(function(r){
-    openDlg('<h2>'+(r.status==='confirmed'?'You are registered ✓':'You are on the waiting list')+'</h2><p class="muted" style="margin:8px 0 14px">'+(r.status==='confirmed'?'':'The organiser will contact you if a place opens. ')+(!LIVE?'Preview mode sends no email.':r.emailed?'We have emailed you the details. Check your junk folder if you cannot see it.':'We could not send an email, so please take a screenshot of this page.')+'</p><button class="primary" data-act="close">Done</button>');
-    return refresh().then(render);
+  if(kind==='signin'){
+    var email=d.email.trim().toLowerCase();
+    if(!allowed(email)) job=Promise.reject(new Error('Please use a Gmail, @student.tp.edu.sg or @tp.edu.sg email.'));
+    else job=db.auth.signInWithOtp({email:email,options:{emailRedirectTo:SITE}}).then(must).then(function(){
+      $('#main').innerHTML=box('<h1>Check your email</h1><p>We sent a sign-in link to <b>'+esc(email)+'</b>.</p><p class="muted">It may take a minute. Look in your junk folder too.</p>');
+    });
+  }
+  else if(kind==='register') job=rpc('register',{p_event:d.event,p_name:d.name,p_student_id:d.student_id,p_diploma:d.diploma,p_year:d.year,p_mobile:d.mobile,p_emergency_name:d.emergency_name,p_emergency_phone:d.emergency_phone,p_consent:d.consent}).then(function(status){
+    openDlg('<h2>'+(status==='confirmed'?'You are registered ✓':'You are on the waiting list')+'</h2><p class="muted" style="margin:8px 0 14px">You can sign in at any time to check your status.</p><button class="primary" data-act="close">Done</button>');
+    return load().then(render);
   });
-  else if(kind==='login') job=call('login',d).then(signedIn);
-  else if(kind==='checkin') job=call('checkin',{eventId:S.checkin.eventId,key:S.checkin.key,studentId:d.studentId}).then(function(r){S.checkin.done=r.title;render();});
-  else if(kind==='saveEvent') job=call('saveEvent',d).then(function(){closeDlg();toast('Event saved.');return S.sel?loadPeople():refresh().then(render);});
-  else if(kind==='complete') job=call('complete',{eventId:S.sel,summary:d.summary}).then(function(){closeDlg();toast('Saved.');return loadPeople();});
-  else if(kind==='viewer') job=showPhotos(d.eventId,{studentId:d.studentId,email:d.email},false);
+  else if(kind==='event'){
+    var row={title:d.title.trim(),start_at:d.start+':00+08:00',venue:d.venue.trim(),description:d.description.trim(),capacity:Number(d.capacity),closing_at:d.closing+':00+08:00'};
+    job=(d.id?db.from('events').update(row).eq('id',d.id):db.from('events').insert(row)).then(must).then(function(){closeDlg();toast('Event saved.');return loadPeople();});
+  }
+  else if(kind==='complete') job=db.from('events').update({summary:d.summary,status:'completed'}).eq('id',S.sel).then(must).then(function(){closeDlg();toast('Saved.');return loadPeople();});
   run(job).then(function(){btn.disabled=false;});
 });
 document.addEventListener('change',function(x){
@@ -278,80 +287,24 @@ document.addEventListener('change',function(x){
     input.disabled=true;
     run(files.reduce(function(chain,file){return chain.then(function(){
       toast('Uploading photo '+(++n)+' of '+files.length+'…');
-      return shrink(file).then(function(img){return call('addPhoto',{eventId:id,image:img,caption:''});});
-    });},Promise.resolve()).then(function(){toast('Photos uploaded.');return showPhotos(id,{},true);}))
+      var path=id+'/'+crypto.randomUUID()+'.jpg';
+      return shrink(file).then(function(blob){return db.storage.from('photos').upload(path,blob,{contentType:'image/jpeg'});}).then(must)
+        .then(function(){return db.from('photos').insert({event_id:id,path:path}).then(must);});
+    });},Promise.resolve()).then(function(){toast('Photos uploaded.');return showPhotos(id,true);}))
     .then(function(){input.disabled=false;input.value='';});
   }
 });
-document.addEventListener('input',function(x){
-  if(x.target.id==='search'){S.search=x.target.value;$('#plist').innerHTML=peopleTable(ev(S.sel));}
-});
-
-/* ---------- preview mode (ignored once deployed) ---------- */
-var DB;
-function sgNow(plusDays){return new Date(Date.now()+8*36e5+(plusDays||0)*864e5).toISOString().slice(0,16);}
-function seed(){
-  function E(id,title,days,venue,cap,desc,status,summary){return {id:id,title:title,start:sgNow(days),venue:venue,description:desc,capacity:cap,closing:sgNow(days-2),status:status||'open',summary:summary||'',attendanceOpen:false,key:''};}
-  function R(id,eventId,name,sid,status,att){return {id:id,eventId:eventId,name:name,studentId:sid,email:sid.toLowerCase()+'@example.com',diploma:'Sample Diploma',year:'2',mobile:'0000 0000',emergencyName:'Sample Contact',emergencyPhone:'0000 0000',status:status,attendedAt:att||'',created:sgNow()};}
-  return {events:[
-    E('e1','Robotics Challenge (sample)',21,'Sample Lab 1',30,'Build and race a line-following robot in teams of three.'),
-    E('e2','Industry Visit (sample)',35,'Sample meeting point',2,'A guided tour of an engineering facility.'),
-    E('e3','Welcome Tea (sample)',-10,'Sample Atrium',40,'Meet your seniors and lecturers.','completed','A warm afternoon of games and conversation.')],
-   regs:[R('r1','e1','Sample Student A','S0001','confirmed'),R('r2','e2','Sample Student B','S0002','confirmed'),R('r3','e2','Sample Student C','S0003','confirmed'),R('r4','e2','Sample Student D','S0004','waiting'),R('r5','e3','Sample Student A','S0001','confirmed',sgNow(-10))],
-   photos:[]};
-}
-function demo(action,d){
-  try{
-    if(!DB){try{DB=JSON.parse(localStorage.getItem('events-demo'));}catch(x){} DB=DB||seed();}
-    var out=demoAct(action,d);
-    try{localStorage.setItem('events-demo',JSON.stringify(DB));}catch(x){}
-    return {ok:true,data:out};
-  }catch(err){return {ok:false,error:err.message};}
-}
-function demoAct(a,d){
-  function one(list,id){return list.filter(function(o){return o.id===id;})[0];}
-  function regs(id){return DB.regs.filter(function(r){return r.eventId===id&&r.status!=='cancelled';});}
-  function fail(m){throw new Error(m);}
-  function promote(id){var e=one(DB.events,id);if(e.status==='completed')return;var free=e.capacity-regs(id).filter(function(r){return r.status==='confirmed';}).length;regs(id).filter(function(r){return r.status==='waiting';}).slice(0,Math.max(free,0)).forEach(function(r){r.status='confirmed';});}
-  function access(eventId){if(d.token)return;if(!regs(eventId).some(function(r){return r.studentId===String(d.studentId).trim().toUpperCase()&&r.email===String(d.email).trim().toLowerCase()&&(r.status==='confirmed'||r.attendedAt);}))fail('No matching registration for this event.');}
-  var e,r;
-  switch(a){
-    case 'init': return {url:location.href.split('?')[0],now:sgNow(),events:DB.events.map(function(x){var m=regs(x.id);return Object.assign({},x,{confirmed:m.filter(function(q){return q.status==='confirmed';}).length,waiting:m.filter(function(q){return q.status==='waiting';}).length,attended:m.filter(function(q){return q.attendedAt;}).length});})};
-    case 'register':
-      e=one(DB.events,d.eventId);if(e.status!=='open'||sgNow()>e.closing)fail('Registration for this event has closed.');
-      r=Object.assign({},d,{id:'r'+Date.now(),studentId:d.studentId.trim().toUpperCase(),email:d.email.trim().toLowerCase(),attendedAt:'',created:sgNow()});delete r.token;
-      if(regs(e.id).some(function(q){return q.studentId===r.studentId;}))fail('This student ID is already registered for the event.');
-      r.status=regs(e.id).filter(function(q){return q.status==='confirmed';}).length<e.capacity?'confirmed':'waiting';DB.regs.push(r);return {status:r.status};
-    case 'checkin':
-      e=one(DB.events,d.eventId);if(!e.attendanceOpen||d.key!==e.key)fail('Check-in is not open. Please ask the organiser for the current QR code.');
-      r=regs(e.id).filter(function(q){return q.studentId===d.studentId.trim().toUpperCase();})[0];
-      if(!r)fail('This student ID is not registered. Please see the organiser.');if(r.status==='waiting')fail('You are on the waiting list. Please see the organiser.');
-      r.attendedAt=r.attendedAt||sgNow();return {title:e.title};
-    case 'login': return {token:'demo',role:d.code};
-    case 'people': return regs(d.eventId);
-    case 'saveEvent':
-      var v={title:d.title,start:d.start,venue:d.venue,description:d.description,closing:d.closing,capacity:Number(d.capacity)};
-      if(d.id){Object.assign(one(DB.events,d.id),v);promote(d.id);}else DB.events.push(Object.assign(v,{id:'e'+Date.now(),status:'open',summary:'',attendanceOpen:false,key:''}));return true;
-    case 'setAttendance': e=one(DB.events,d.eventId);e.attendanceOpen=d.open;e.key=d.open?Math.random().toString(36).slice(2,10):'';return {key:e.key};
-    case 'checkKey': return {key:one(DB.events,d.eventId).key};
-    case 'mark': one(DB.regs,d.id).attendedAt=d.present?sgNow():'';return true;
-    case 'cancel': r=one(DB.regs,d.id);r.status='cancelled';promote(r.eventId);return true;
-    case 'complete': e=one(DB.events,d.eventId);e.summary=d.summary;e.status=d.reopen?'open':'completed';e.attendanceOpen=false;e.key='';if(d.reopen)promote(e.id);return true;
-    case 'addPhoto': DB.photos.push({id:'p'+Date.now()+Math.random(),eventId:d.eventId,caption:'',image:d.image});return true;
-    case 'photos': access(d.eventId);return DB.photos.filter(function(p){return p.eventId===d.eventId;});
-    case 'photo': r=one(DB.photos,d.id);access(r.eventId);return {image:r.image};
-    case 'deletePhoto': DB.photos=DB.photos.filter(function(p){return p.id!==d.id;});return true;
-  }
-}
+document.addEventListener('input',function(x){ if(x.target.id==='search'){S.search=x.target.value;$('#plist').innerHTML=peopleTable();} });
 
 /* ---------- start ---------- */
-$('#demo').hidden=!!LIVE;
-function start(params){
-  if(params.checkin){S.view='checkin';S.checkin={eventId:params.checkin,key:params.k};}
-  run(refresh().then(render));
+function start(){
+  if(!db){$('#main').innerHTML=box('<h1>Not set up yet</h1><p class="muted">The sign-up system is being prepared. Please check back soon.</p>');return;}
+  var q=new URLSearchParams(location.search);
+  if(q.get('checkin')){keep('checkin',q.get('checkin')+'|'+q.get('k'));history.replaceState(null,'',SITE);}
+  if(q.get('token_hash')){showConfirm(q.get('token_hash'));return;}
+  run(db.auth.getSession().then(function(r){ if(r.data.session) return enter(r.data.session); showSignIn(); }));
 }
-if(GAS) google.script.url.getLocation(function(l){start(l.parameter||{});});
-else { var q=new URLSearchParams(location.search); start({checkin:q.get('checkin'),k:q.get('k')}); }
+start();
 </script>
 </body>
 </html>
